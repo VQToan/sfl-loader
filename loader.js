@@ -1,5 +1,5 @@
 /*!
- * SFL Loader v1.0.0 - thin bootstrap "khung" for the Sunflower Land bot.
+ * SFL Loader v1.1.0 - thin bootstrap "khung" for the Sunflower Land bot.
  * Injected by cdp-injector.py. Pulls sfl-automation.js from the PRIVATE repo
  * VQToan/sfl-bot via api.github.com (raw.githubusercontent.com 404s on private
  * repos), evals it, starts the bot, then polls version.json for updates.
@@ -12,8 +12,8 @@
   window.__sflLoaderActive = true;
 
   try {
-    const LOADER_VERSION = '1.0.0', REPO = 'VQToan/sfl-bot', BRANCH = 'main';
-    const POLL_MS = 300000, ERROR_BACKOFF_MS = 30000;
+    const LOADER_VERSION = '1.1.0', REPO = 'VQToan/sfl-bot', BRANCH = 'main';
+    const POLL_MS = 120000, ERROR_BACKOFF_MS = 30000;
     const TOKEN_KEY = 'sfl_update_token', CACHE_KEY = 'sfl_bundle_cache', BACKUP_KEY = 'sfl_bundle_backup';
     const ETAG_KEY = 'sfl_update_etag', LASTCHECK_KEY = 'sfl_update_lastcheck';
     const MANIFEST_URL = `https://api.github.com/repos/${REPO}/contents/version.json?ref=${BRANCH}`;
@@ -95,17 +95,31 @@
       btn: 'all:unset;cursor:pointer;padding:5px 10px;border-radius:7px;font:600 12px ' + FONT + ';background:#2a2f3a;color:#cfd5e1;',
       btnP: 'all:unset;cursor:pointer;padding:5px 10px;border-radius:7px;font:600 12px ' + FONT + ';background:#2f7d32;color:#fff;',
       input: 'all:unset;box-sizing:border-box;width:100%;padding:6px 8px;border-radius:6px;background:#11141a;border:1px solid #3a4150;color:#e9ecf1;font:12px ui-monospace,monospace;',
+      badge: 'all:unset;box-sizing:border-box;width:34px;height:34px;border-radius:999px;display:flex;align-items:center;justify-content:center;' +
+        'background:#1c1f26;color:#cfd5e1;border:1px solid #333a48;box-shadow:0 4px 14px rgba(0,0,0,.4);font:600 15px ' + FONT + ';' +
+        'cursor:pointer;opacity:.72;transition:opacity .15s ease,background .15s ease;',
     };
-    let uiShadow = null, uiCard = null;
+    let uiShadow = null, uiCard = null, uiBadge = null;
 
     function ensureUI() {
       if (uiCard && uiCard.isConnected) return;
       const host = document.createElement('div');
       host.id = '__sfl_loader_host';
-      host.style.cssText = 'all:initial;position:fixed;right:16px;bottom:16px;z-index:2147483647;';
+      host.style.cssText = 'all:initial;position:fixed;right:16px;bottom:16px;z-index:2147483647;display:flex;flex-direction:column;align-items:flex-end;gap:8px;';
       uiShadow = host.attachShadow({ mode: 'open' });
       uiCard = document.createElement('div'); uiCard.style.cssText = ST.card;
-      uiShadow.appendChild(uiCard); (document.body || document.documentElement).appendChild(host);
+      uiBadge = document.createElement('button');
+      uiBadge.id = '__sfl_loader_badge';
+      uiBadge.type = 'button';
+      uiBadge.title = 'Check for bot updates';
+      uiBadge.textContent = '↻';
+      uiBadge.style.cssText = ST.badge;
+      uiBadge.addEventListener('click', () => { forceCheck().catch((e) => warn('badge check failed:', msgOf(e))); });
+      uiBadge.addEventListener('mouseenter', () => { uiBadge.style.opacity = '1'; });
+      uiBadge.addEventListener('mouseleave', () => { uiBadge.style.opacity = '0.72'; });
+      uiShadow.appendChild(uiCard);
+      uiShadow.appendChild(uiBadge);
+      (document.body || document.documentElement).appendChild(host);
     }
 
     function render(state, data) {
@@ -113,7 +127,7 @@
       uiState = state;
       if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
       ensureUI();
-      if (state === 'hidden') { uiCard.style.display = 'none'; uiCard.innerHTML = ''; return; }
+      if (state === 'hidden') { uiCard.style.display = 'none'; uiCard.innerHTML = ''; setBadge('↻', 'Check for bot updates'); return; }
       const msg = (t) => `<div style="${ST.msg}">${esc(t)}</div>`;
       const btn = (id, label, primary) => `<button id="${id}" style="${primary ? ST.btnP : ST.btn}">${label}</button>`;
       const autohide = (ms) => { hideTimer = setTimeout(() => { hideTimer = null; render('hidden'); }, ms); };
@@ -132,6 +146,7 @@
         inner += msg(`🆕 v${data.version} available (running v${data.local || '?'}).`) +
           `<div style="${ST.row}">${btn('later', 'Later', 0)}${btn('go', 'Update', 1)}</div>`;
         bind = () => { click('#later', () => { dismissedVersion = data.version; render('hidden'); }); click('#go', () => update(data.version)); };
+        setBadge('🆕', `v${data.version} available - click to update`, '#fbbf24');
       } else if (state === 'updating') {
         inner += msg(data.label || `⏳ Updating to v${data.version}...`);
       } else if (state === 'updated') { inner += msg(`✅ ${data.label || 'Updated to'} v${data.version}.`); autohide(6000); }
@@ -167,6 +182,44 @@
         }
         render('error', { message: `Boot failed: ${msgOf(e)}`, retry: boot });
       }
+    }
+
+    function setBadge(glyph, title, tone) {
+      if (!uiBadge) return;
+      uiBadge.textContent = glyph || '↻';
+      uiBadge.title = title || 'Check for bot updates';
+      uiBadge.style.color = tone || '#cfd5e1';
+      uiBadge.style.borderColor = tone ? tone : '#333a48';
+    }
+
+    // Manual check: always bypasses the ETag cache and always reports a result.
+    async function forceCheck() {
+      if (checking || updating) return status();
+      if (!lsGet(TOKEN_KEY)) { render('need-token'); return status(); }
+      checking = true;
+      ensureUI(); setBadge('…', 'Checking…', '#93c5fd');
+      try {
+        const man = await fetchManifest(null);
+        lsSet(LASTCHECK_KEY, String(Date.now())); failStreak = 0;
+        if (man.etag) lsSet(ETAG_KEY, man.etag);
+        remoteVersion = man.version; dismissedVersion = null;
+        const local = (window.sfl && window.sfl.version) || null;
+        if (!local) { await boot(); return status(); }
+        if (compareVersions(man.version, local) > 0) {
+          render('update-available', { version: man.version, local });
+        } else {
+          render('updated', { label: 'Already up to date at', version: local });
+        }
+      } catch (e) {
+        failStreak += 1;
+        render('error', { message: `Check failed: ${msgOf(e)}`, retry: forceCheck });
+      } finally {
+        checking = false;
+        setBadge(uiState === 'update-available' ? '🆕' : '↻',
+          uiState === 'update-available' ? `v${remoteVersion} available - click to check again` : 'Check for bot updates',
+          uiState === 'update-available' ? '#fbbf24' : null);
+      }
+      return status();
     }
 
     async function check() {
@@ -251,7 +304,7 @@
       setTimeout(() => { check().catch((e) => warn('check crashed:', msgOf(e))).then(scheduleNext); }, delay);
     }
 
-    window.sflBoot = { version: LOADER_VERSION, check, update, rollback, status, setToken, clearToken, repo: REPO, branch: BRANCH };
+    window.sflBoot = { version: LOADER_VERSION, check, forceCheck, checkNow: forceCheck, update, rollback, status, setToken, clearToken, repo: REPO, branch: BRANCH };
     log(`v${LOADER_VERSION} injected for ${REPO}@${BRANCH}`);
     boot()
       .catch((e) => warn('boot crashed:', msgOf(e)))
