@@ -1,8 +1,9 @@
 /*!
- * SFL Loader v1.1.0 - thin bootstrap "khung" for the Sunflower Land bot.
- * Injected by cdp-injector.py. Pulls sfl-automation.js from the PRIVATE repo
- * VQToan/sfl-bot via api.github.com (raw.githubusercontent.com 404s on private
- * repos), evals it, starts the bot, then polls version.json for updates.
+ * SFL Loader v1.2.0 - thin bootstrap "khung" for the Sunflower Land bot.
+ * Injected by cdp-injector.py. Pulls built sfl-automation.js from the `release`
+ * branch of the PRIVATE repo VQToan/sfl-bot via api.github.com (using a GitHub
+ * PAT; raw.githubusercontent.com 404s on private repos), evals it, starts the bot,
+ * then polls version.json for updates.
  * Safe to re-inject. API: window.sflBoot = {version, check, update, rollback,
  * status, setToken, clearToken, repo, branch}.
  */
@@ -12,7 +13,7 @@
   window.__sflLoaderActive = true;
 
   try {
-    const LOADER_VERSION = '1.1.0', REPO = 'VQToan/sfl-bot', BRANCH = 'main';
+    const LOADER_VERSION = '1.2.0', REPO = 'VQToan/sfl-bot', BRANCH = 'release';
     const POLL_MS = 120000, ERROR_BACKOFF_MS = 30000;
     const TOKEN_KEY = 'sfl_update_token', CACHE_KEY = 'sfl_bundle_cache', BACKUP_KEY = 'sfl_bundle_backup';
     const ETAG_KEY = 'sfl_update_etag', LASTCHECK_KEY = 'sfl_update_lastcheck';
