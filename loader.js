@@ -2,8 +2,8 @@
  * SFL Loader v1.2.0 - thin bootstrap "khung" for the Sunflower Land bot.
  * Injected by cdp-injector.py. Pulls built sfl-automation.js from the `release`
  * branch of the PRIVATE repo VQToan/sfl-bot via api.github.com (using a GitHub
- * PAT; raw.githubusercontent.com 404s on private repos), evals it, starts the bot,
- * then polls version.json for updates.
+ * PAT; raw.githubusercontent.com 404s on private repos), evals it without starting,
+ * then polls version.json for updates. Update and rollback still restart a running bot.
  * Safe to re-inject. API: window.sflBoot = {version, check, update, rollback,
  * status, setToken, clearToken, repo, branch}.
  */
@@ -172,13 +172,13 @@
         lsSet(CACHE_KEY, code);
         if (man.etag) lsSet(ETAG_KEY, man.etag);
         lsSet(LASTCHECK_KEY, String(Date.now()));
-        remoteVersion = man.version; startBot();
-        log(`booted v${window.sfl && window.sfl.version}`); render('hidden');
+        remoteVersion = man.version;
+        log(`loaded v${window.sfl && window.sfl.version} (not started)`); render('hidden');
       } catch (e) {
         errlog('boot failed:', msgOf(e));
         const cache = lsGet(CACHE_KEY);
         if (cache) {
-          try { runBundle(cache); startBot(); render('offline-cache', { version: window.sfl && window.sfl.version }); return; }
+          try { runBundle(cache); render('offline-cache', { version: window.sfl && window.sfl.version }); return; }
           catch (e2) { warn('cached bundle unusable:', msgOf(e2)); }
         }
         render('error', { message: `Boot failed: ${msgOf(e)}`, retry: boot });
