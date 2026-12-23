@@ -1,5 +1,5 @@
 /*!
- * SFL Loader v1.2.0 - thin bootstrap "khung" for the Sunflower Land bot.
+ * SFL Loader v1.3.0 - thin bootstrap "khung" for the Sunflower Land bot.
  * Injected by cdp-injector.py. Pulls built sfl-automation.js from the `release`
  * branch of the PRIVATE repo VQToan/sfl-bot via api.github.com (using a GitHub
  * PAT; raw.githubusercontent.com 404s on private repos), evals it without starting,
@@ -13,8 +13,8 @@
   window.__sflLoaderActive = true;
 
   try {
-    const LOADER_VERSION = '1.2.0', REPO = 'VQToan/sfl-bot', BRANCH = 'release';
-    const POLL_MS = 120000, ERROR_BACKOFF_MS = 30000;
+    const LOADER_VERSION = '1.3.0', REPO = 'VQToan/sfl-bot', BRANCH = 'release';
+    const POLL_MS = 120000, ERROR_BACKOFF_MS = 30000, MAX_CHANGELOG_ITEMS = 8;
     const TOKEN_KEY = 'sfl_update_token', CACHE_KEY = 'sfl_bundle_cache', BACKUP_KEY = 'sfl_bundle_backup';
     const ETAG_KEY = 'sfl_update_etag', LASTCHECK_KEY = 'sfl_update_lastcheck';
     const MANIFEST_URL = `https://api.github.com/repos/${REPO}/contents/version.json?ref=${BRANCH}`;
@@ -44,7 +44,33 @@
     }
 
     let uiState = 'hidden', remoteVersion = null, dismissedVersion = null;
+    let remoteTitle = '', remoteChangelog = [];
     let checking = false, updating = false, failStreak = 0, hideTimer = null;
+
+    function normalizeChangelog(raw) {
+      if (Array.isArray(raw)) {
+        return raw.map((x) => String(x == null ? '' : x).trim()).filter(Boolean).slice(0, MAX_CHANGELOG_ITEMS);
+      }
+      if (typeof raw === 'string' && raw.trim()) {
+        const lines = raw.replace(/\r\n/g, '\n').split('\n');
+        const out = [];
+        let inSummary = false, sawSummary = false;
+        for (const ln of lines) {
+          const t = ln.trim();
+          if (/^#{1,3}\s+summary\b/i.test(t)) { inSummary = true; sawSummary = true; continue; }
+          if (sawSummary && inSummary && /^#{1,3}\s+/.test(t)) break;
+          if (!sawSummary && /^#{1,3}\s+(verification|test|tests|testing|checklist)\b/i.test(t)) break;
+          const m = ln.match(/^[-*]\s+(.+)$/);
+          if (m && (!sawSummary || inSummary)) {
+            const clean = m[1].replace(/`([^`]*)`/g, '$1').replace(/\*\*([^*]+)\*\*/g, '$1').trim();
+            if (clean) out.push(clean.slice(0, 160));
+            if (out.length >= MAX_CHANGELOG_ITEMS) break;
+          }
+        }
+        return out;
+      }
+      return [];
+    }
 
     // ---------------------------------------------------------------- network
     async function ghFetch(url, extraHeaders) {
@@ -56,6 +82,20 @@
       try { return await once(); }
       catch (e) { warn('network error, retrying once:', msgOf(e)); await sleep(1200); return once(); }
     }
+    async function fetchReleaseNotesFallback(version) {
+      try {
+        const res = await ghFetch(`https://api.github.com/repos/${REPO}/releases/tags/v${version}`, { Accept: 'application/vnd.github+json' });
+        if (!res.ok) return { title: '', changelog: [] };
+        const data = safeJSON(await res.text());
+        if (!data) return { title: '', changelog: [] };
+        return {
+          title: typeof data.name === 'string' ? data.name.trim() : '',
+          changelog: normalizeChangelog(data.body || ''),
+        };
+      } catch (_) {
+        return { title: '', changelog: [] };
+      }
+    }
     async function fetchManifest(etag) {
       const res = await ghFetch(MANIFEST_URL, etag ? { 'If-None-Match': etag } : null);
       if (res.status === 304) return { notModified: true };
@@ -64,7 +104,12 @@
       if (!data || typeof data.version !== 'string') throw new Error('invalid version.json');
       const version = data.version.trim().replace(/^v/i, '');
       if (!SEMVER_RE.test(version)) throw new Error(`invalid manifest version: ${data.version}`);
-      return { version, etag: res.headers.get('etag') };
+      return {
+        version,
+        title: typeof data.title === 'string' ? data.title.trim() : '',
+        changelog: normalizeChangelog(data.changelog),
+        etag: res.headers.get('etag'),
+      };
     }
     async function fetchBundle(version) {
       const res = await ghFetch(BUNDLE_URL);
@@ -89,9 +134,13 @@
 
     // --------------------------------------------------------------- UI pill
     const ST = {
-      card: 'box-sizing:border-box;min-width:200px;max-width:320px;padding:10px 12px;border-radius:10px;background:#1c1f26;color:#e9ecf1;' +
+      card: 'box-sizing:border-box;min-width:220px;max-width:360px;padding:10px 12px;border-radius:10px;background:#1c1f26;color:#e9ecf1;' +
         'border:1px solid #333a48;box-shadow:0 6px 24px rgba(0,0,0,.45);display:none;flex-direction:column;gap:8px;font:12px/1.45 ' + FONT + ';',
       head: 'font:600 12px ' + FONT + ';color:#f2f5fa;', msg: 'color:#aab2c0;word-break:break-word;',
+      changelogBox: 'max-height:150px;overflow-y:auto;padding:7px 9px;border-radius:7px;background:#11141a;border:1px solid #2b3140;' +
+        'display:flex;flex-direction:column;gap:4px;font:11.5px/1.45 ' + FONT + ';color:#cfd5e1;',
+      changelogTitle: 'font-weight:600;color:#f2f5fa;word-break:break-word;',
+      changelogItem: 'word-break:break-word;',
       row: 'display:flex;gap:8px;justify-content:flex-end;align-items:center;',
       btn: 'all:unset;cursor:pointer;padding:5px 10px;border-radius:7px;font:600 12px ' + FONT + ';background:#2a2f3a;color:#cfd5e1;',
       btnP: 'all:unset;cursor:pointer;padding:5px 10px;border-radius:7px;font:600 12px ' + FONT + ';background:#2f7d32;color:#fff;',
@@ -144,7 +193,16 @@
           inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); save(); } });
         };
       } else if (state === 'update-available') {
+        const items = Array.isArray(data.changelog) ? data.changelog : [];
+        let logHtml = '';
+        if (data.title || items.length) {
+          logHtml = `<div style="${ST.changelogBox}">` +
+            (data.title ? `<div style="${ST.changelogTitle}">${esc(data.title)}</div>` : '') +
+            items.map((line) => `<div style="${ST.changelogItem}">• ${esc(line)}</div>`).join('') +
+            `</div>`;
+        }
         inner += msg(`🆕 v${data.version} available (running v${data.local || '?'}).`) +
+          logHtml +
           `<div style="${ST.row}">${btn('later', 'Later', 0)}${btn('go', 'Update', 1)}</div>`;
         bind = () => { click('#later', () => { dismissedVersion = data.version; render('hidden'); }); click('#go', () => update(data.version)); };
         setBadge('🆕', `v${data.version} available - click to update`, '#fbbf24');
@@ -193,6 +251,19 @@
       uiBadge.style.borderColor = tone ? tone : '#333a48';
     }
 
+    async function resolveRemoteNotes(man) {
+      let title = man.title || '';
+      let changelog = Array.isArray(man.changelog) ? man.changelog : [];
+      if (!changelog.length) {
+        const fb = await fetchReleaseNotesFallback(man.version);
+        if (!title && fb.title) title = fb.title;
+        if (fb.changelog.length) changelog = fb.changelog;
+      }
+      remoteTitle = title;
+      remoteChangelog = changelog;
+      return { title, changelog };
+    }
+
     // Manual check: always bypasses the ETag cache and always reports a result.
     async function forceCheck() {
       if (checking || updating) return status();
@@ -207,8 +278,11 @@
         const local = (window.sfl && window.sfl.version) || null;
         if (!local) { await boot(); return status(); }
         if (compareVersions(man.version, local) > 0) {
-          render('update-available', { version: man.version, local });
+          const notes = await resolveRemoteNotes(man);
+          render('update-available', { version: man.version, local, title: notes.title, changelog: notes.changelog });
         } else {
+          remoteTitle = man.title || '';
+          remoteChangelog = Array.isArray(man.changelog) ? man.changelog : [];
           render('updated', { label: 'Already up to date at', version: local });
         }
       } catch (e) {
@@ -237,7 +311,10 @@
         const local = (window.sfl && window.sfl.version) || null;
         if (!local) { await boot(); return; }
         if (compareVersions(man.version, local) > 0) {
-          if (dismissedVersion !== man.version) render('update-available', { version: man.version, local });
+          const notes = await resolveRemoteNotes(man);
+          if (dismissedVersion !== man.version) {
+            render('update-available', { version: man.version, local, title: notes.title, changelog: notes.changelog });
+          }
         } else if (uiState === 'update-available') render('hidden');
       } catch (e) { failStreak += 1; warn(`check failed (${failStreak}):`, msgOf(e)); }
       finally { checking = false; }
@@ -298,7 +375,15 @@
     }
     function clearToken() { lsDel(TOKEN_KEY); lsDel(ETAG_KEY); render('need-token'); }
     function status() {
-      return { loader: LOADER_VERSION, local: (window.sfl && window.sfl.version) || null, remote: remoteVersion, state: uiState, lastCheck: Number(lsGet(LASTCHECK_KEY)) || null };
+      return {
+        loader: LOADER_VERSION,
+        local: (window.sfl && window.sfl.version) || null,
+        remote: remoteVersion,
+        state: uiState,
+        title: remoteTitle,
+        changelog: remoteChangelog.slice(),
+        lastCheck: Number(lsGet(LASTCHECK_KEY)) || null,
+      };
     }
     function scheduleNext() {
       const delay = failStreak > 0 && failStreak < 5 ? ERROR_BACKOFF_MS : POLL_MS;
