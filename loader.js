@@ -1,11 +1,13 @@
 /*!
- * SFL Loader v1.3.0 - thin bootstrap "khung" for the Sunflower Land bot.
- * Injected by cdp-injector.py. Pulls built sfl-automation.js from the `release`
- * branch of the PRIVATE repo VQToan/sfl-bot via api.github.com (using a GitHub
- * PAT; raw.githubusercontent.com 404s on private repos), evals it without starting,
- * then polls version.json for updates. Update and rollback still restart a running bot.
- * Safe to re-inject. API: window.sflBoot = {version, check, update, rollback,
- * status, setToken, clearToken, repo, branch}.
+ * SFL Loader v1.5.2 - thin bootstrap "khung" for the Sunflower Land bot.
+ * Runs in both the main tab (sunflower-land.com) and portal iframes (*.sunflower-land.com).
+ * Main tab pulls built sfl-automation.js via Cloudflare R2 (License Key) with fallback to
+ * the `release` branch of the PRIVATE repo VQToan/sfl-bot via api.github.com (GitHub PAT;
+ * raw.githubusercontent.com 404s on private repos), evals it without starting, polls
+ * version.json for updates, and relays the cached bundle to child *.sunflower-land.com
+ * minigame iframes via postMessage. Safe to re-inject.
+ * API: window.sflBoot = {version, check, update, rollback, status,
+ * setToken, clearToken, setKey, clearKey, setApiUrl, repo, branch}.
  */
 (function () {
   'use strict';
@@ -13,8 +15,14 @@
   window.__sflLoaderActive = true;
 
   try {
-    const LOADER_VERSION = '1.3.0', REPO = 'VQToan/sfl-bot', BRANCH = 'release';
+    const LOADER_VERSION = '1.5.2', REPO = 'VQToan/sfl-bot', BRANCH = 'release';
+    const CLOUD_SESSION_KEY = 'sfl_cloud_session', CLOUD_API_URL_KEY = 'sfl_cloud_api_url';
+    const DEFAULT_CLOUD_API_URL = 'https://sfl-bot-api.2nd-vqtoan1807.workers.dev';
+    const IFRAME_REQ_SRC = 'sfl-loader-iframe', IFRAME_RES_SRC = 'sfl-loader-parent';
+    const ALLOWED_IFRAME_ORIGIN_RE = /^https:\/\/([a-z0-9-]+\.)+sunflower-land\.com$/i;
+    const ALLOWED_PARENT_ORIGIN_RE = /^https:\/\/sunflower-land\.com$/i;
     const POLL_MS = 120000, ERROR_BACKOFF_MS = 30000, MAX_CHANGELOG_ITEMS = 8;
+    const IFRAME_RETRY_MS = 700, IFRAME_MAX_RETRIES = 40;
     const TOKEN_KEY = 'sfl_update_token', CACHE_KEY = 'sfl_bundle_cache', BACKUP_KEY = 'sfl_bundle_backup';
     const ETAG_KEY = 'sfl_update_etag', LASTCHECK_KEY = 'sfl_update_lastcheck';
     const MANIFEST_URL = `https://api.github.com/repos/${REPO}/contents/version.json?ref=${BRANCH}`;
@@ -27,6 +35,58 @@
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const msgOf = (e) => String((e && (e.message || e)) || 'unknown error');
     const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+    function isMinigameIframe() {
+      try {
+        const host = String(window.location && window.location.hostname || '').toLowerCase();
+        return window.parent && window.parent !== window && ALLOWED_IFRAME_ORIGIN_RE.test(`https://${host}`);
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // Minigame iframe path: borrow the already-fetched bundle from parent window over postMessage
+    // so subdomains never need a GitHub PAT in their separate localStorage.
+    if (isMinigameIframe()) {
+      if (window.__sflMinigameHostActive) return;
+      let done = false, tries = 0, timer = null;
+      const cleanup = () => {
+        if (timer) { clearInterval(timer); timer = null; }
+        try { window.removeEventListener('message', onBundle); } catch (_) {}
+      };
+      const onBundle = (ev) => {
+        if (done) return;
+        if (!ev || ev.source !== window.parent) return;
+        const orig = String(ev.origin || '');
+        if (!ALLOWED_PARENT_ORIGIN_RE.test(orig) && !/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(orig)) return;
+        const data = ev.data;
+        if (!data || data.source !== IFRAME_RES_SRC || data.type !== 'bundle' || typeof data.code !== 'string') return;
+        if (data.code.length < 500) return;
+        done = true;
+        cleanup();
+        try {
+          (0, eval)(data.code);
+          log(`iframe loaded bundle on ${window.location.hostname}`);
+        } catch (e) {
+          errlog('iframe eval failed:', msgOf(e));
+        }
+      };
+      const requestBundle = () => {
+        if (done || window.__sflMinigameHostActive) { cleanup(); return; }
+        tries += 1;
+        try {
+          window.parent.postMessage({ source: IFRAME_REQ_SRC, type: 'need-bundle', host: String(window.location.hostname || '') }, '*');
+        } catch (_) {}
+        if (tries >= IFRAME_MAX_RETRIES) {
+          cleanup();
+          warn('iframe bundle request timed out');
+        }
+      };
+      window.addEventListener('message', onBundle);
+      requestBundle();
+      timer = setInterval(requestBundle, IFRAME_RETRY_MS);
+      return;
+    }
 
     function lsGet(k) { try { return localStorage.getItem(k); } catch (_) { return null; } }
     function lsSet(k, v) { try { localStorage.setItem(k, String(v)); return true; } catch (_) { warn('storage write failed:', k); return false; } }
@@ -46,6 +106,7 @@
     let uiState = 'hidden', remoteVersion = null, dismissedVersion = null;
     let remoteTitle = '', remoteChangelog = [];
     let checking = false, updating = false, failStreak = 0, hideTimer = null;
+    let cachedBundle = null;
 
     function normalizeChangelog(raw) {
       if (Array.isArray(raw)) {
@@ -73,6 +134,59 @@
     }
 
     // ---------------------------------------------------------------- network
+    function getCloudApiUrl() {
+      const raw = String((window && window.__SFL_CLOUD_API_URL__) || lsGet(CLOUD_API_URL_KEY) || DEFAULT_CLOUD_API_URL || '').trim().replace(/\/+$/, '');
+      return /^https?:\/\//i.test(raw) ? raw : '';
+    }
+    function readCloudSession() {
+      const data = safeJSON(lsGet(CLOUD_SESSION_KEY) || '');
+      return data && typeof data === 'object' && data.refreshToken ? data : null;
+    }
+    function isCloudMode() {
+      return !!(getCloudApiUrl() && readCloudSession());
+    }
+    function hasAnyAuth() {
+      return isCloudMode() || !!lsGet(TOKEN_KEY);
+    }
+    async function refreshCloudSession() {
+      const apiUrl = getCloudApiUrl();
+      const cur = readCloudSession();
+      if (!apiUrl || !cur || !cur.refreshToken) return null;
+      try {
+        const res = await fetch(`${apiUrl}/api/auth/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken: cur.refreshToken }),
+          cache: 'no-store',
+        });
+        if (res.status === 401 || res.status === 403) { lsDel(CLOUD_SESSION_KEY); return null; }
+        if (!res.ok) return null;
+        const data = safeJSON(await res.text());
+        if (!data || !data.accessToken || !data.refreshToken) return null;
+        const next = Object.assign({}, data, { apiUrl, savedAt: Date.now() });
+        lsSet(CLOUD_SESSION_KEY, JSON.stringify(next));
+        return next;
+      } catch (_) {
+        return null;
+      }
+    }
+    async function cloudFetch(path, extraHeaders, retry = true) {
+      const apiUrl = getCloudApiUrl();
+      let session = readCloudSession();
+      if (!apiUrl || !session) throw new Error('Cloud session missing');
+      if (!session.accessToken || (session.accessExpiresAt && session.accessExpiresAt <= Date.now() + 15000)) {
+        const refreshed = await refreshCloudSession();
+        if (refreshed) session = refreshed;
+      }
+      const headers = Object.assign({}, extraHeaders || {});
+      if (session.accessToken) headers.Authorization = `Bearer ${session.accessToken}`;
+      const res = await fetch(`${apiUrl}${path}`, { headers, cache: 'no-store', credentials: 'omit' });
+      if (res.status === 401 && retry) {
+        const refreshed = await refreshCloudSession();
+        if (refreshed && refreshed.accessToken) return cloudFetch(path, extraHeaders, false);
+      }
+      return res;
+    }
     async function ghFetch(url, extraHeaders) {
       const headers = { Accept: 'application/vnd.github.raw', 'X-GitHub-Api-Version': '2022-11-28' };
       const token = lsGet(TOKEN_KEY);
@@ -83,6 +197,7 @@
       catch (e) { warn('network error, retrying once:', msgOf(e)); await sleep(1200); return once(); }
     }
     async function fetchReleaseNotesFallback(version) {
+      if (isCloudMode()) return { title: '', changelog: [] };
       try {
         const res = await ghFetch(`https://api.github.com/repos/${REPO}/releases/tags/v${version}`, { Accept: 'application/vnd.github+json' });
         if (!res.ok) return { title: '', changelog: [] };
@@ -97,7 +212,9 @@
       }
     }
     async function fetchManifest(etag) {
-      const res = await ghFetch(MANIFEST_URL, etag ? { 'If-None-Match': etag } : null);
+      const res = isCloudMode()
+        ? await cloudFetch('/api/bundle/manifest', etag ? { 'If-None-Match': etag } : null)
+        : await ghFetch(MANIFEST_URL, etag ? { 'If-None-Match': etag } : null);
       if (res.status === 304) return { notModified: true };
       if (!res.ok) throw new Error(`manifest HTTP ${res.status}`);
       const data = safeJSON(await res.text());
@@ -112,7 +229,9 @@
       };
     }
     async function fetchBundle(version) {
-      const res = await ghFetch(BUNDLE_URL);
+      const res = isCloudMode()
+        ? await cloudFetch('/api/bundle/latest.js')
+        : await ghFetch(BUNDLE_URL);
       if (!res.ok) throw new Error(`bundle HTTP ${res.status}`);
       const code = await res.text();
       validateBundle(code, version);
@@ -130,6 +249,25 @@
       stopBot();
       (0, eval)(code);
       if (!window.sfl || typeof window.sfl.version !== 'string') throw new Error('bundle did not expose window.sfl');
+      cachedBundle = code;
+    }
+
+    // Relay cached bundle strictly to *.sunflower-land.com child iframes.
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('message', (ev) => {
+        if (!ev || !ev.source || ev.source === window) return;
+        const orig = String(ev.origin || '');
+        if (!ALLOWED_IFRAME_ORIGIN_RE.test(orig)) return;
+        const data = ev.data;
+        if (!data || data.source !== IFRAME_REQ_SRC || data.type !== 'need-bundle') return;
+        const code = cachedBundle || lsGet(CACHE_KEY);
+        if (!code || code.length < 500) return;
+        try {
+          ev.source.postMessage({ source: IFRAME_RES_SRC, type: 'bundle', code }, orig);
+        } catch (e) {
+          warn('iframe relay failed:', msgOf(e));
+        }
+      });
     }
 
     // --------------------------------------------------------------- UI pill
@@ -185,10 +323,21 @@
       let inner = `<div style="${ST.head}">${esc(data.title || 'SFL loader')}</div>`, bind = null;
 
       if (state === 'need-token') {
-        inner += msg(`GitHub token needed for ${REPO} (repo read access).`) +
-          `<input id="tok" type="password" autocomplete="off" placeholder="ghp_..." style="${ST.input}">` + btn('save', 'Save', 1);
+        inner += msg('Enter your SFL License Key (SFL-...) or GitHub PAT (ghp_...) to load the bot.') +
+          `<input id="tok" type="password" autocomplete="off" placeholder="SFL-XXXX-XXXX-XXXX or ghp_..." style="${ST.input}">` +
+          `<div style="${ST.row}">${btn('save', 'Connect', 1)}</div>`;
         bind = () => {
-          const inp = uiCard.querySelector('#tok'), save = () => setToken(inp.value);
+          const inp = uiCard.querySelector('#tok'), btnEl = uiCard.querySelector('#save');
+          const save = () => {
+            const raw = String(inp.value == null ? '' : inp.value).trim();
+            if (!raw) return;
+            if (/^SFL-/i.test(raw)) {
+              if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Checking…'; }
+              setKey(raw);
+            } else {
+              setToken(raw);
+            }
+          };
           click('#save', save); inp.focus();
           inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); save(); } });
         };
@@ -211,17 +360,37 @@
       } else if (state === 'updated') { inner += msg(`✅ ${data.label || 'Updated to'} v${data.version}.`); autohide(6000); }
       else if (state === 'error') {
         inner += msg(data.message || 'Update failed.');
-        if (typeof data.retry === 'function') { inner += `<div style="${ST.row}">${btn('retry', 'Retry', 1)}</div>`; bind = () => click('#retry', data.retry); }
+        const btns = [];
+        if (data.changeAuth) btns.push(btn('reauth', 'Change Key', 0));
+        if (typeof data.retry === 'function') btns.push(btn('retry', 'Retry', 1));
+        if (btns.length) {
+          inner += `<div style="${ST.row}">${btns.join('')}</div>`;
+          bind = () => {
+            if (data.changeAuth) click('#reauth', () => render('need-token'));
+            if (typeof data.retry === 'function') click('#retry', data.retry);
+          };
+        }
       } else if (state === 'offline-cache') { inner += msg(`⚠️ Offline - running cached v${data.version || '?'}.`); autohide(8000); }
       uiCard.style.display = 'flex';
       uiCard.innerHTML = inner;
       if (bind) { try { bind(); } catch (e) { warn('ui bind failed:', msgOf(e)); } }
     }
 
+    async function migrateLegacyKeyInToken() {
+      if (isCloudMode()) return false;
+      const legacy = String(lsGet(TOKEN_KEY) || '').trim();
+      if (!/^SFL-/i.test(legacy)) return false;
+      lsDel(TOKEN_KEY);
+      log('migrating SFL license key from legacy token slot');
+      await setKey(legacy);
+      return true;
+    }
+
     // ---------------------------------------------------------- boot / check
     async function boot() {
       if (window.sfl && window.sfl.version) { log(`bot already running (v${window.sfl.version}), polling only`); return; }
-      if (!lsGet(TOKEN_KEY)) { render('need-token'); return; }
+      if (await migrateLegacyKeyInToken()) return;
+      if (!hasAnyAuth()) { render('need-token'); return; }
       try {
         let man = await fetchManifest(lsGet(ETAG_KEY));
         if (man.notModified) { lsDel(ETAG_KEY); man = await fetchManifest(null); }
@@ -239,7 +408,7 @@
           try { runBundle(cache); render('offline-cache', { version: window.sfl && window.sfl.version }); return; }
           catch (e2) { warn('cached bundle unusable:', msgOf(e2)); }
         }
-        render('error', { message: `Boot failed: ${msgOf(e)}`, retry: boot });
+        render('error', { message: `Boot failed: ${msgOf(e)}`, retry: boot, changeAuth: /401|Cloud session missing/i.test(msgOf(e)) });
       }
     }
 
@@ -267,7 +436,11 @@
     // Manual check: always bypasses the ETag cache and always reports a result.
     async function forceCheck() {
       if (checking || updating) return status();
-      if (!lsGet(TOKEN_KEY)) { render('need-token'); return status(); }
+      if (!isCloudMode() && /^SFL-/i.test(String(lsGet(TOKEN_KEY) || '').trim())) {
+        await migrateLegacyKeyInToken();
+        return status();
+      }
+      if (!hasAnyAuth()) { render('need-token'); return status(); }
       checking = true;
       ensureUI(); setBadge('…', 'Checking…', '#93c5fd');
       try {
@@ -287,7 +460,7 @@
         }
       } catch (e) {
         failStreak += 1;
-        render('error', { message: `Check failed: ${msgOf(e)}`, retry: forceCheck });
+        render('error', { message: `Check failed: ${msgOf(e)}`, retry: forceCheck, changeAuth: /401|Cloud session missing/i.test(msgOf(e)) });
       } finally {
         checking = false;
         setBadge(uiState === 'update-available' ? '🆕' : '↻',
@@ -299,7 +472,7 @@
 
     async function check() {
       if (checking || updating) return;
-      if (!lsGet(TOKEN_KEY)) { if (!(window.sfl && window.sfl.version)) render('need-token'); return; }
+      if (!hasAnyAuth()) { if (!(window.sfl && window.sfl.version)) render('need-token'); return; }
       checking = true;
       try {
         const man = await fetchManifest(lsGet(ETAG_KEY));
@@ -370,13 +543,52 @@
     function setToken(token) {
       const t = String(token == null ? '' : token).trim();
       if (!t) { lsDel(TOKEN_KEY); return false; }
+      if (/^SFL-/i.test(t)) { lsDel(TOKEN_KEY); return setKey(t); }
       lsSet(TOKEN_KEY, t); log('token saved'); render('hidden'); boot();
       return true;
     }
-    function clearToken() { lsDel(TOKEN_KEY); lsDel(ETAG_KEY); render('need-token'); }
+    function setApiUrl(url) {
+      const clean = String(url == null ? '' : url).trim().replace(/\/+$/, '');
+      if (!clean || !/^https?:\/\//i.test(clean)) { lsDel(CLOUD_API_URL_KEY); return ''; }
+      lsSet(CLOUD_API_URL_KEY, clean);
+      return clean;
+    }
+    async function setKey(key, apiUrl) {
+      if (apiUrl !== undefined) setApiUrl(apiUrl);
+      const url = getCloudApiUrl();
+      const k = String(key == null ? '' : key).trim().toUpperCase();
+      if (!url) { render('error', { message: 'Cloud API URL missing (call setApiUrl first).' }); return { ok: false, error: 'NO_API_URL' }; }
+      if (!k) { render('error', { message: 'License key required.' }); return { ok: false, error: 'EMPTY_KEY' }; }
+      try {
+        const res = await fetch(`${url}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: k, deviceLabel: 'loader' }),
+          cache: 'no-store',
+        });
+        const data = safeJSON(await res.text());
+        if (!res.ok || !data || !data.accessToken || !data.refreshToken) {
+          const msg = (data && (data.message || data.error)) || `HTTP ${res.status}`;
+          render('error', { message: `Key login failed: ${msg}`, retry: () => render('need-token') });
+          return { ok: false, error: msg };
+        }
+        lsSet(CLOUD_SESSION_KEY, JSON.stringify(Object.assign({}, data, { apiUrl: url, savedAt: Date.now() })));
+        lsDel(ETAG_KEY);
+        log('cloud key authenticated');
+        render('hidden');
+        await boot();
+        return { ok: true, user: data.user };
+      } catch (e) {
+        render('error', { message: `Key login error: ${msgOf(e)}`, retry: () => render('need-token') });
+        return { ok: false, error: msgOf(e) };
+      }
+    }
+    function clearKey() { lsDel(CLOUD_SESSION_KEY); lsDel(ETAG_KEY); if (!lsGet(TOKEN_KEY)) render('need-token'); }
+    function clearToken() { lsDel(TOKEN_KEY); lsDel(ETAG_KEY); if (!isCloudMode()) render('need-token'); }
     function status() {
       return {
         loader: LOADER_VERSION,
+        source: isCloudMode() ? 'cloudflare-r2' : (lsGet(TOKEN_KEY) ? 'github' : 'none'),
         local: (window.sfl && window.sfl.version) || null,
         remote: remoteVersion,
         state: uiState,
@@ -390,7 +602,27 @@
       setTimeout(() => { check().catch((e) => warn('check crashed:', msgOf(e))).then(scheduleNext); }, delay);
     }
 
-    window.sflBoot = { version: LOADER_VERSION, check, forceCheck, checkNow: forceCheck, update, rollback, status, setToken, clearToken, repo: REPO, branch: BRANCH };
+    window.sflBoot = {
+      version: LOADER_VERSION,
+      iframeRelay: true,
+      hasBundleCache: () => {
+        const c = cachedBundle || lsGet(CACHE_KEY);
+        return typeof c === 'string' && c.length >= 500;
+      },
+      check,
+      forceCheck,
+      checkNow: forceCheck,
+      update,
+      rollback,
+      status,
+      setToken,
+      clearToken,
+      setKey,
+      clearKey,
+      setApiUrl,
+      repo: REPO,
+      branch: BRANCH,
+    };
     log(`v${LOADER_VERSION} injected for ${REPO}@${BRANCH}`);
     boot()
       .catch((e) => warn('boot crashed:', msgOf(e)))
