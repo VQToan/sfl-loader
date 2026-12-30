@@ -1,5 +1,5 @@
 /*!
- * SFL Loader v1.5.2 - thin bootstrap "khung" for the Sunflower Land bot.
+ * SFL Loader v1.6.0 - thin bootstrap "khung" for the Sunflower Land bot.
  * Runs in both the main tab (sunflower-land.com) and portal iframes (*.sunflower-land.com).
  * Main tab pulls built sfl-automation.js via Cloudflare R2 (License Key) with fallback to
  * the `release` branch of the PRIVATE repo VQToan/sfl-bot via api.github.com (GitHub PAT;
@@ -15,7 +15,7 @@
   window.__sflLoaderActive = true;
 
   try {
-    const LOADER_VERSION = '1.5.2', REPO = 'VQToan/sfl-bot', BRANCH = 'release';
+    const LOADER_VERSION = '1.6.0', REPO = 'VQToan/sfl-bot', BRANCH = 'release';
     const CLOUD_SESSION_KEY = 'sfl_cloud_session', CLOUD_API_URL_KEY = 'sfl_cloud_api_url';
     const DEFAULT_CLOUD_API_URL = 'https://sfl-bot-api.2nd-vqtoan1807.workers.dev';
     const IFRAME_REQ_SRC = 'sfl-loader-iframe', IFRAME_RES_SRC = 'sfl-loader-parent';
@@ -27,7 +27,7 @@
     const ETAG_KEY = 'sfl_update_etag', LASTCHECK_KEY = 'sfl_update_lastcheck';
     const MANIFEST_URL = `https://api.github.com/repos/${REPO}/contents/version.json?ref=${BRANCH}`;
     const BUNDLE_URL = `https://api.github.com/repos/${REPO}/contents/sfl-automation.js?ref=${BRANCH}`;
-    const SEMVER_RE = /^\d+(\.\d+){0,2}$/;
+    const SEMVER_RE = /^\d+(\.\d+){0,2}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/;
     const FONT = 'ui-sans-serif,system-ui,-apple-system,sans-serif';
     const log = (...a) => { try { console.log('[SFL-LOADER]', ...a); } catch (_) {} };
     const warn = (...a) => { try { console.warn('[SFL-LOADER]', ...a); } catch (_) {} };
@@ -93,17 +93,46 @@
     function lsDel(k) { try { localStorage.removeItem(k); } catch (_) {} }
     function safeJSON(t) { try { return JSON.parse(t); } catch (_) { return null; } }
 
-    // Semver compare on numeric parts, missing parts = 0. Returns -1 | 0 | 1.
+    // SemVer 2.0 compare supporting prerelease tags (e.g. 7.30.0 > 7.30.0-beta.2 > 7.30.0-beta.1).
     function parseVersion(v) {
-      return String(v == null ? '' : v).trim().replace(/^v/i, '').split('.').map((p) => { const n = parseInt(p, 10); return Number.isFinite(n) ? n : 0; });
+      const clean = String(v == null ? '' : v).trim().replace(/^v/i, '');
+      const dashIdx = clean.indexOf('-');
+      const coreStr = dashIdx >= 0 ? clean.slice(0, dashIdx) : clean;
+      const preStr = dashIdx >= 0 ? clean.slice(dashIdx + 1) : '';
+      const core = coreStr.split('.').map((p) => { const n = parseInt(p, 10); return Number.isFinite(n) ? n : 0; });
+      const pre = preStr ? preStr.split('.') : [];
+      return { core, pre };
     }
     function compareVersions(a, b) {
       const pa = parseVersion(a), pb = parseVersion(b);
-      for (let i = 0, len = Math.max(pa.length, pb.length); i < len; i++) { const x = pa[i] || 0, y = pb[i] || 0; if (x !== y) return x > y ? 1 : -1; }
+      for (let i = 0, len = Math.max(pa.core.length, pb.core.length); i < len; i++) {
+        const x = pa.core[i] || 0, y = pb.core[i] || 0;
+        if (x !== y) return x > y ? 1 : -1;
+      }
+      if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+      if (pa.pre.length === 0) return 1;
+      if (pb.pre.length === 0) return -1;
+      for (let i = 0, len = Math.max(pa.pre.length, pb.pre.length); i < len; i++) {
+        if (i >= pa.pre.length) return -1;
+        if (i >= pb.pre.length) return 1;
+        const x = pa.pre[i], y = pb.pre[i];
+        if (x === y) continue;
+        const xn = /^\d+$/.test(x), yn = /^\d+$/.test(y);
+        if (xn && yn) return Number(x) > Number(y) ? 1 : -1;
+        if (xn !== yn) return xn ? -1 : 1;
+        return x > y ? 1 : -1;
+      }
       return 0;
     }
+    function isBetaVersion(v) {
+      return /-beta(?:\.|$)/i.test(String(v || ''));
+    }
+    function needsChannelSwitch(man, local) {
+      if (!isCloudMode() || !local || !man || man.version === local) return false;
+      return (man.channel === 'staging') !== isBetaVersion(local);
+    }
 
-    let uiState = 'hidden', remoteVersion = null, dismissedVersion = null;
+    let uiState = 'hidden', remoteVersion = null, remoteChannel = null, dismissedVersion = null;
     let remoteTitle = '', remoteChangelog = [];
     let checking = false, updating = false, failStreak = 0, hideTimer = null;
     let cachedBundle = null;
@@ -221,8 +250,14 @@
       if (!data || typeof data.version !== 'string') throw new Error('invalid version.json');
       const version = data.version.trim().replace(/^v/i, '');
       if (!SEMVER_RE.test(version)) throw new Error(`invalid manifest version: ${data.version}`);
+      const hdrChan = String((res.headers && res.headers.get && res.headers.get('x-sfl-channel')) || '').trim().toLowerCase();
+      const rawChan = String(data.channel || hdrChan || '').trim().toLowerCase();
+      const channel = (rawChan === 'staging' || rawChan === 'production')
+        ? rawChan
+        : (isBetaVersion(version) ? 'staging' : 'production');
       return {
         version,
+        channel,
         title: typeof data.title === 'string' ? data.title.trim() : '',
         changelog: normalizeChangelog(data.changelog),
         etag: res.headers.get('etag'),
@@ -239,7 +274,8 @@
     }
     function validateBundle(code, version) {
       if (!code || code.length < 500) throw new Error('bundle too small');
-      const re = new RegExp(`version\\s*:\\s*['"]v?${version.replace(/\./g, '\\.')}['"]`);
+      const escaped = String(version).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`version\\s*:\\s*['"]v?${escaped}['"]`);
       if (!re.test(code)) throw new Error(`bundle version mismatch (expected ${version})`);
       if (code.indexOf('window.sfl') === -1) throw new Error('bundle does not define window.sfl');
     }
@@ -387,20 +423,24 @@
     }
 
     // ---------------------------------------------------------- boot / check
-    async function boot() {
-      if (window.sfl && window.sfl.version) { log(`bot already running (v${window.sfl.version}), polling only`); return; }
-      if (await migrateLegacyKeyInToken()) return;
+    async function boot(opts) {
+      const force = !!(opts && opts.force);
+      const wasRunning = !!(window.sfl && window.sfl.version);
+      if (wasRunning && !force) { log(`bot already running (v${window.sfl.version}), polling only`); return; }
+      if (!force && await migrateLegacyKeyInToken()) return;
       if (!hasAnyAuth()) { render('need-token'); return; }
       try {
-        let man = await fetchManifest(lsGet(ETAG_KEY));
+        let man = await fetchManifest(force ? null : lsGet(ETAG_KEY));
         if (man.notModified) { lsDel(ETAG_KEY); man = await fetchManifest(null); }
         const code = await fetchBundle(man.version);
         runBundle(code);
+        if (force && wasRunning) startBot();
         lsSet(CACHE_KEY, code);
         if (man.etag) lsSet(ETAG_KEY, man.etag);
         lsSet(LASTCHECK_KEY, String(Date.now()));
         remoteVersion = man.version;
-        log(`loaded v${window.sfl && window.sfl.version} (not started)`); render('hidden');
+        remoteChannel = man.channel;
+        log(`loaded v${window.sfl && window.sfl.version} (${man.channel}${force && wasRunning ? ', restarted' : ', not started'})`); render('hidden');
       } catch (e) {
         errlog('boot failed:', msgOf(e));
         const cache = lsGet(CACHE_KEY);
@@ -447,10 +487,10 @@
         const man = await fetchManifest(null);
         lsSet(LASTCHECK_KEY, String(Date.now())); failStreak = 0;
         if (man.etag) lsSet(ETAG_KEY, man.etag);
-        remoteVersion = man.version; dismissedVersion = null;
+        remoteVersion = man.version; remoteChannel = man.channel; dismissedVersion = null;
         const local = (window.sfl && window.sfl.version) || null;
         if (!local) { await boot(); return status(); }
-        if (compareVersions(man.version, local) > 0) {
+        if (compareVersions(man.version, local) > 0 || needsChannelSwitch(man, local)) {
           const notes = await resolveRemoteNotes(man);
           render('update-available', { version: man.version, local, title: notes.title, changelog: notes.changelog });
         } else {
@@ -479,11 +519,12 @@
         lsSet(LASTCHECK_KEY, String(Date.now())); failStreak = 0;
         if (man.notModified) return;
         if (man.etag) lsSet(ETAG_KEY, man.etag);
-        if (man.version === remoteVersion) return;
+        if (man.version === remoteVersion && man.channel === remoteChannel) return;
         remoteVersion = man.version;
+        remoteChannel = man.channel;
         const local = (window.sfl && window.sfl.version) || null;
         if (!local) { await boot(); return; }
-        if (compareVersions(man.version, local) > 0) {
+        if (compareVersions(man.version, local) > 0 || needsChannelSwitch(man, local)) {
           const notes = await resolveRemoteNotes(man);
           if (dismissedVersion !== man.version) {
             render('update-available', { version: man.version, local, title: notes.title, changelog: notes.changelog });
@@ -574,9 +615,14 @@
         }
         lsSet(CLOUD_SESSION_KEY, JSON.stringify(Object.assign({}, data, { apiUrl: url, savedAt: Date.now() })));
         lsDel(ETAG_KEY);
-        log('cloud key authenticated');
+        lsDel(CACHE_KEY);
+        cachedBundle = null;
+        remoteVersion = null;
+        remoteChannel = (data.user && data.user.channel) || null;
+        dismissedVersion = null;
+        log(`cloud key authenticated (channel=${remoteChannel || 'production'})`);
         render('hidden');
-        await boot();
+        await boot({ force: true });
         return { ok: true, user: data.user };
       } catch (e) {
         render('error', { message: `Key login error: ${msgOf(e)}`, retry: () => render('need-token') });
@@ -586,9 +632,11 @@
     function clearKey() { lsDel(CLOUD_SESSION_KEY); lsDel(ETAG_KEY); if (!lsGet(TOKEN_KEY)) render('need-token'); }
     function clearToken() { lsDel(TOKEN_KEY); lsDel(ETAG_KEY); if (!isCloudMode()) render('need-token'); }
     function status() {
+      const sess = readCloudSession();
       return {
         loader: LOADER_VERSION,
         source: isCloudMode() ? 'cloudflare-r2' : (lsGet(TOKEN_KEY) ? 'github' : 'none'),
+        channel: remoteChannel || (sess && sess.user && sess.user.channel) || 'production',
         local: (window.sfl && window.sfl.version) || null,
         remote: remoteVersion,
         state: uiState,
